@@ -22,12 +22,14 @@ def dbconn():
     folder=os.path.dirname(DB)
     if folder: os.makedirs(folder,exist_ok=True)
     c=sqlite3.connect(DB,timeout=10); c.row_factory=sqlite3.Row
-    c.execute('CREATE TABLE IF NOT EXISTS nodes(id INTEGER PRIMARY KEY,name TEXT NOT NULL,address TEXT NOT NULL,port INTEGER NOT NULL DEFAULT 22,snmp_port INTEGER NOT NULL DEFAULT 161,created_at INTEGER NOT NULL)')
+    c.execute("CREATE TABLE IF NOT EXISTS nodes(id INTEGER PRIMARY KEY,name TEXT NOT NULL,address TEXT NOT NULL,port INTEGER NOT NULL DEFAULT 22,snmp_port INTEGER NOT NULL DEFAULT 161,created_at INTEGER NOT NULL,community TEXT NOT NULL DEFAULT '')")
     cols={r[1] for r in c.execute('PRAGMA table_info(nodes)')}
     if 'snmp_port' not in cols: c.execute('ALTER TABLE nodes ADD COLUMN snmp_port INTEGER NOT NULL DEFAULT 161')
+    if 'community' not in cols: c.execute("ALTER TABLE nodes ADD COLUMN community TEXT NOT NULL DEFAULT ''")
     c.execute('CREATE TABLE IF NOT EXISTS samples(node_id INTEGER NOT NULL,ts_ms INTEGER NOT NULL,cpu_percent REAL,memory_percent REAL,rx_bps REAL,tx_bps REAL,interfaces_json TEXT NOT NULL,PRIMARY KEY(node_id,ts_ms))')
     c.execute("CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY,username TEXT NOT NULL UNIQUE,display_name TEXT NOT NULL,role TEXT NOT NULL CHECK(role IN ('admin','viewer')),salt BLOB NOT NULL,password_hash BLOB NOT NULL,created_at INTEGER NOT NULL)")
     c.execute('CREATE TABLE IF NOT EXISTS sessions(token_hash TEXT PRIMARY KEY,user_id INTEGER NOT NULL,expires_at INTEGER NOT NULL,created_at INTEGER NOT NULL,FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE)')
+    os.chmod(DB,0o600)
     return c
 
 def password_hash(password,salt=None):
@@ -113,12 +115,13 @@ def as_int(s):
     m=re.search(r'-?\d+',s)
     return int(m.group(0)) if m else None
 
-def snmp_output(tool,host,port,oids):
-    if not COMMUNITY: raise RuntimeError('not-configured')
-    if any(ch in COMMUNITY for ch in (chr(10),chr(13),'"',chr(92))): raise RuntimeError('invalid community format')
+def snmp_output(tool,host,port,oids,community=None):
+    community=COMMUNITY if community is None else community
+    if not community: raise RuntimeError('not-configured')
+    if any(ch in community for ch in (chr(10),chr(13),'"',chr(92))): raise RuntimeError('invalid community format')
     with tempfile.TemporaryDirectory(prefix='vfm-snmp-') as cfg:
         conf=os.path.join(cfg,'snmp.conf')
-        with open(conf,'w',encoding='utf-8') as f: f.write('defVersion 2c'+chr(10)+'defCommunity '+COMMUNITY+chr(10))
+        with open(conf,'w',encoding='utf-8') as f: f.write('defVersion 2c'+chr(10)+'defCommunity '+community+chr(10))
         os.chmod(conf,0o600)
         env=os.environ.copy(); env['SNMPCONFPATH']=cfg
         target='udp:'+host+':'+str(port)
@@ -148,15 +151,16 @@ def uptime_text(ticks):
 
 def collect(node):
     base={'id':node['id'],'name':node['name'],'address':node['address'],'snmp_port':node['snmp_port']}
-    if not COMMUNITY: return dict(base,snmp_status='not-configured',snmp_error='Community is not configured on the Ubuntu host.',interfaces=[])
+    community=node['community'] or COMMUNITY
+    if not community: return dict(base,snmp_status='not-configured',snmp_error='No SNMP community is set for this router or as the global default.',interfaces=[])
     try:
-        vals=snmp_output('snmpget',node['address'],node['snmp_port'],['.1.3.6.1.2.1.1.5.0','.1.3.6.1.2.1.1.3.0','.1.3.6.1.2.1.1.1.0']).splitlines()
+        vals=snmp_output('snmpget',node['address'],node['snmp_port'],['.1.3.6.1.2.1.1.5.0','.1.3.6.1.2.1.1.3.0','.1.3.6.1.2.1.1.1.0'],community).splitlines()
         if not vals or any('No Such' in v or 'Timeout' in v for v in vals): raise RuntimeError('no-response')
         sys_name=clean_value(vals[0]) if len(vals)>0 else None
         ticks=as_int(vals[1]) if len(vals)>1 else None
         sys_descr=clean_value(vals[2]) if len(vals)>2 else None
-        iftable=walk_records(snmp_output('snmpwalk',node['address'],node['snmp_port'],['.1.3.6.1.2.1.2.2.1']),'.1.3.6.1.2.1.2.2.1')
-        ifxtable=walk_records(snmp_output('snmpwalk',node['address'],node['snmp_port'],['.1.3.6.1.2.1.31.1.1.1']),'.1.3.6.1.2.1.31.1.1.1')
+        iftable=walk_records(snmp_output('snmpwalk',node['address'],node['snmp_port'],['.1.3.6.1.2.1.2.2.1'],community),'.1.3.6.1.2.1.2.2.1')
+        ifxtable=walk_records(snmp_output('snmpwalk',node['address'],node['snmp_port'],['.1.3.6.1.2.1.31.1.1.1'],community),'.1.3.6.1.2.1.31.1.1.1')
         interfaces=[]
         for idx,row in sorted(iftable.items()):
             ext=ifxtable.get(idx,{})
@@ -167,12 +171,12 @@ def collect(node):
             interfaces.append({'name':name,'admin_status':labels.get(admin,'unknown'),'oper_status':labels.get(oper,'unknown'),'in_octets':in_octets,'out_octets':out_octets})
         cpu=None; memory=None
         try:
-            cpus=snmp_output('snmpwalk',node['address'],node['snmp_port'],['.1.3.6.1.2.1.25.3.3.1.2'])
+            cpus=snmp_output('snmpwalk',node['address'],node['snmp_port'],['.1.3.6.1.2.1.25.3.3.1.2'],community)
             loads=[as_int(x.split('=',1)[1] if '=' in x else x) for x in cpus.splitlines()]; loads=[x for x in loads if x is not None]
             if loads: cpu=round(sum(loads)/len(loads))
         except Exception: pass
         try:
-            storage=walk_records(snmp_output('snmpwalk',node['address'],node['snmp_port'],['.1.3.6.1.2.1.25.2.3.1']),'.1.3.6.1.2.1.25.2.3.1')
+            storage=walk_records(snmp_output('snmpwalk',node['address'],node['snmp_port'],['.1.3.6.1.2.1.25.2.3.1'],community),'.1.3.6.1.2.1.25.2.3.1')
             ratios=[]
             for row in storage.values():
                 desc=clean_value(row.get(3,'')).lower()
@@ -285,10 +289,13 @@ class Handler(BaseHTTPRequestHandler):
                 ident=create_user(str(d.get('username','')),str(d.get('display_name','')),str(d.get('role','viewer')),str(d.get('password','')))
                 self.send_json(201,{'id':ident});return
             if path!='/api/nodes': self.send_json(404,{'error':'not found'}); return
-            name=str(d.get('name','')).strip(); address=str(d.get('address','')).strip(); port=int(d.get('snmp_port',161))
+            name=str(d.get('name','')).strip(); address=str(d.get('address','')).strip(); port=int(d.get('snmp_port',161));community=d.get('community','')
+            if not isinstance(community,str):raise ValueError('SNMP community must be text.')
+            community=community.strip()
+            if len(community)>255 or any(ch in community for ch in ('\n','\r','"',chr(92))):raise ValueError('SNMP community contains unsupported characters or is too long.')
             if not name or not address or len(name)>100 or len(address)>253 or not 1<=port<=65535: raise ValueError('provide a name, address, and valid SNMP port (1–65535)')
             if not re.fullmatch(r'[A-Za-z0-9_.:-]+',address): raise ValueError('address must be an IP address or hostname')
-            with dbconn() as c: ident=c.execute('INSERT INTO nodes(name,address,snmp_port,created_at) VALUES(?,?,?,?)',(name,address,port,int(time.time()))).lastrowid
+            with dbconn() as c: ident=c.execute('INSERT INTO nodes(name,address,snmp_port,created_at,community) VALUES(?,?,?,?,?)',(name,address,port,int(time.time()),community)).lastrowid
             self.send_json(201,{'id':ident})
         except sqlite3.IntegrityError:self.send_json(409,{'error':'that username already exists'})
         except (ValueError,TypeError,json.JSONDecodeError) as e: self.send_json(400,{'error':str(e)})

@@ -16,7 +16,9 @@ The installer creates a self-signed TLS certificate for 172.19.11.110. HTTPS enc
 
 ## Configure read-only SNMP
 
-Set the community only on the Ubuntu host; never put the real value in the browser, repository, or chat:
+When adding a router in the web UI, enter its read-only community in the password-style SNMP community field. The value is sent over HTTPS, stored in the local SQLite database, and never returned by the API or shown on the dashboard. The database file is restricted to the service account (mode 0600); it is not encrypted at rest, so protect the Ubuntu host and its backups.
+
+The per-router community overrides the optional global default. To configure that default on Ubuntu:
 
     sudoedit /etc/vyos-manager/snmp.env
 
@@ -28,6 +30,8 @@ Then restart:
 
     sudo systemctl restart vyos-manager
     sudo systemctl status vyos-manager
+
+Do not commit real communities to GitHub or send them in chat. SNMPv2c communities are not encrypted on the network; restrict the management network and prefer SNMPv3 where available.
 
 On each VyOS router, configure a read-only community and allow the manager IP using your router's own management process. The dashboard itself does not change router configuration. SNMPv2c communities are not encrypted on the network; restrict the management network and prefer SNMPv3 where available.
 
