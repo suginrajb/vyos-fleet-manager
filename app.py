@@ -251,8 +251,21 @@ class Handler(BaseHTTPRequestHandler):
                 req=urllib.request.Request('https://api.github.com/repos/suginrajb/vyos-fleet-manager/releases/latest',headers={'Accept':'application/vnd.github+json','User-Agent':'VyOS-Fleet-Manager'})
                 with urllib.request.urlopen(req,timeout=8) as res:release=json.load(res)
                 assets=[{'name':a.get('name'),'size':a.get('size'),'digest':a.get('digest')} for a in release.get('assets',[])]
-                self.send_json(200,{'available':True,'tag':release.get('tag_name'),'url':release.get('html_url'),'assets':assets,'install_enabled':False,'note':'Automatic installation remains disabled until a signed release/update installer is configured.'})
+                names={a['name'] for a in assets};signed_assets={'vyos-fleet-manager-ubuntu.tar.gz','SHA256SUMS','SHA256SUMS.sig'}<=names
+                trusted_key=os.path.isfile('/etc/vyos-manager/update-public.pem')
+                helper=os.path.isfile('/usr/local/sbin/vyos-manager-upgrade') and os.access('/usr/local/sbin/vyos-manager-upgrade',os.X_OK)
+                enabled=bool(signed_assets and trusted_key and helper and not release.get('draft') and not release.get('prerelease'))
+                note='Signed release is ready; the updater verifies the signature and checksum before installing.' if enabled else ('Latest release is missing signed assets.' if not signed_assets else ('Install the release verification public key on Ubuntu.' if not trusted_key else 'Run the latest installer to enable the update helper.'))
+                self.send_json(200,{'available':True,'tag':release.get('tag_name'),'url':release.get('html_url'),'assets':assets,'install_enabled':enabled,'note':note})
             except Exception:self.send_json(200,{'available':False,'install_enabled':False,'note':'No published release is available yet.'})
+            return
+        if path=='/api/update/status':
+            if user['role']!='admin':self.send_json(403,{'error':'administrator role required'});return
+            try:
+                with open('/var/lib/vyos-manager/update-status.json',encoding='utf-8') as f:status=json.load(f)
+                self.send_json(200,status)
+            except FileNotFoundError:self.send_json(200,{'state':'idle','message':'No update has been started.'})
+            except Exception:self.send_json(200,{'state':'unknown','message':'Update status is unavailable.'})
             return
         self.send_json(404,{'error':'not found'})
     def do_POST(self):
@@ -276,7 +289,7 @@ class Handler(BaseHTTPRequestHandler):
                 with dbconn() as c:c.execute('INSERT INTO sessions(token_hash,user_id,expires_at,created_at) VALUES(?,?,?,?)',(hashlib.sha256(token.encode()).hexdigest(),row['id'],now+SESSION_TTL,now))
                 self.send_json(200,{'user':user_view(row)},{'Set-Cookie':COOKIE+'='+urllib.parse.quote(token)+'; Path=/; Max-Age='+str(SESSION_TTL)+'; Secure; HttpOnly; SameSite=Strict'})
                 return
-            user=self.require_user(admin=path in ('/api/nodes','/api/users'))
+            user=self.require_user(admin=path in ('/api/nodes','/api/users','/api/update/install'))
             if not user:return
             if path=='/api/logout':
                 raw=self.headers.get('Cookie','')
@@ -288,6 +301,21 @@ class Handler(BaseHTTPRequestHandler):
             if path=='/api/users':
                 ident=create_user(str(d.get('username','')),str(d.get('display_name','')),str(d.get('role','viewer')),str(d.get('password','')))
                 self.send_json(201,{'id':ident});return
+            if path=='/api/update/install':
+                if not os.path.isfile('/etc/vyos-manager/update-public.pem') or not os.access('/usr/local/sbin/vyos-manager-upgrade',os.X_OK):self.send_json(409,{'error':'verified updater is not configured; install the signing public key and latest installer first'});return
+                request_path='/var/lib/vyos-manager/update-request'
+                try:
+                    with open('/var/lib/vyos-manager/update-status.json',encoding='utf-8') as f:st=json.load(f)
+                    if st.get('state')=='running' and int(time.time())-int(st.get('updated_at',0))<1800:self.send_json(409,{'error':'an update is already running'});return
+                except FileNotFoundError:pass
+                except Exception:pass
+                if os.path.exists(request_path):self.send_json(409,{'error':'an update request is already queued'});return
+                try:
+                    fd=os.open(request_path,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
+                    with os.fdopen(fd,'w') as f:f.write('upgrade\n')
+                except FileExistsError:self.send_json(409,{'error':'an update request is already queued'});return
+                except Exception:self.send_json(503,{'error':'could not queue the updater request'});return
+                self.send_json(202,{'accepted':True,'message':'Update request queued. The root systemd job verifies the signed release before installation.'});return
             if path!='/api/nodes': self.send_json(404,{'error':'not found'}); return
             name=str(d.get('name','')).strip(); address=str(d.get('address','')).strip(); port=int(d.get('snmp_port',161));community=d.get('community','')
             if not isinstance(community,str):raise ValueError('SNMP community must be text.')

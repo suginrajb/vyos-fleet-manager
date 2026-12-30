@@ -6,13 +6,35 @@ SERVICE_USER=vyos-manager
 PUBLIC_IP=172.19.11.110
 if [[ "$(id -u)" -ne 0 ]]; then echo "Run with sudo: sudo bash install.sh" >&2; exit 1; fi
 command -v python3 >/dev/null || { echo "Install Python 3 first (Ubuntu: sudo apt install python3)" >&2; exit 1; }
-if ! command -v snmpget >/dev/null 2>&1 || ! command -v ssh >/dev/null 2>&1 || ! command -v openssl >/dev/null 2>&1; then apt-get update; apt-get install -y snmp openssh-client openssl; fi
+if ! command -v snmpget >/dev/null 2>&1 || ! command -v ssh >/dev/null 2>&1 || ! command -v openssl >/dev/null 2>&1 || ! command -v curl >/dev/null 2>&1; then apt-get update; apt-get install -y snmp openssh-client openssl curl; fi
 SCRIPT_DIR="$(cd -- "$(dirname -- "$0")" && pwd)"
 if ! id "$SERVICE_USER" >/dev/null 2>&1; then useradd --system --home "$DATA_DIR" --shell /usr/sbin/nologin "$SERVICE_USER"; fi
 install -d -o root -g root -m 0755 "$APP_DIR"
 install -d -o "$SERVICE_USER" -g "$SERVICE_USER" -m 0750 "$DATA_DIR"
 install -d -o root -g "$SERVICE_USER" -m 0750 /etc/vyos-manager
 for f in app.py ui.html login.html admin.html; do install -o root -g root -m 0644 "$SCRIPT_DIR/$f" "$APP_DIR/$f"; done
+install -d -o root -g root -m 0755 /usr/local/sbin
+install -o root -g root -m 0750 "$SCRIPT_DIR/update.sh" /usr/local/sbin/vyos-manager-upgrade
+cat >/etc/systemd/system/vyos-manager-upgrade.service <<'UNIT'
+[Unit]
+Description=Verify and install a signed VyOS Fleet Manager release
+After=network-online.target
+Wants=network-online.target
+[Service]
+Type=oneshot
+User=root
+ExecStart=/usr/local/sbin/vyos-manager-upgrade --worker
+TimeoutStartSec=30min
+UNIT
+cat >/etc/systemd/system/vyos-manager-upgrade.path <<'UNIT'
+[Unit]
+Description=Watch for an authorized Fleet Manager upgrade request
+[Path]
+PathExists=/var/lib/vyos-manager/update-request
+Unit=vyos-manager-upgrade.service
+[Install]
+WantedBy=multi-user.target
+UNIT
 if [[ ! -e /etc/vyos-manager/snmp.env ]]; then install -o root -g root -m 0600 /dev/null /etc/vyos-manager/snmp.env; fi
 if [[ ! -s /etc/vyos-manager/tls.crt || ! -s /etc/vyos-manager/tls.key ]]; then
   openssl req -x509 -newkey rsa:3072 -nodes -days 825 -keyout /etc/vyos-manager/tls.key -out /etc/vyos-manager/tls.crt -subj "/CN=$PUBLIC_IP" -addext "subjectAltName=IP:$PUBLIC_IP" >/dev/null 2>&1
@@ -51,6 +73,7 @@ ReadWritePaths=/var/lib/vyos-manager
 WantedBy=multi-user.target
 UNIT
 systemctl daemon-reload
+systemctl enable --now vyos-manager-upgrade.path
 systemctl enable vyos-manager.service
 systemctl restart vyos-manager.service
 for _ in $(seq 1 20); do systemctl is-active --quiet vyos-manager.service && break; sleep 1; done

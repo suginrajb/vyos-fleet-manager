@@ -51,15 +51,32 @@ Add verified router host keys to **/etc/vyos-manager/known_hosts**. Verify finge
 
 Make the env file root-owned and readable by the service group, then restart the service. If SSH is not configured, SNMP monitoring still works and the config/BGP views report that SSH is unavailable. Secrets in returned configuration are redacted before display; still treat the displayed configuration as sensitive.
 
-## Updates
+## Install verified updates from the admin UI
 
-The admin page can check GitHub Releases. There is no published release channel yet, so automatic installation is intentionally disabled. Do not enable unattended installation until a trusted release process with verified artifacts is configured.
+The Admin page has Check for updates and Install verified update controls. Installation is enabled only when a stable GitHub Release contains the archive, SHA256SUMS, and SHA256SUMS.sig; the updater verifies the detached OpenSSL signature against a pinned public key, checks the archive hash and file list, then runs the fixed installer. The upgrade runs as a separate transient systemd job, keeps a backup under /var/backups/vyos-manager-updates, and restores the previous app files if installation fails.
+
+Set up a release-signing key once. Keep the private key off the Ubuntu server and out of Git; put it only in the GitHub Actions secret. On a trusted maintainer workstation:
+
+    openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -out vfm-release-private.pem
+    openssl pkey -in vfm-release-private.pem -pubout -out update-public.pem
+    gh secret set VFM_RELEASE_SIGNING_PRIVATE_KEY < vfm-release-private.pem
+
+Install only the public key on the Ubuntu manager:
+
+    sudo install -o root -g root -m 0644 update-public.pem /etc/vyos-manager/update-public.pem
+
+Never send or commit vfm-release-private.pem. Protect GitHub tag/release permissions. The release workflow runs when a v* tag is pushed, builds the installer archive, signs its checksum manifest, and publishes all three release assets. For example, after committing the intended release:
+
+    git tag v2.1.0
+    git push origin v2.1.0
+
+Re-run the installer once to install the root-owned updater helper and its systemd path-triggered service; the web service does not receive sudo privileges. Then open Admin → Check for updates; the install button appears only when the trusted key and signed release assets are available. The UI action installs the latest stable signed release; the helper performs verification again before making changes.
 
 ## Local operations
 
 - URL: **https://172.19.11.110/**
 - Service: **sudo systemctl status vyos-manager**
-- Logs: **sudo journalctl -u vyos-manager -f**
+- Logs: **sudo journalctl -u vyos-manager -f**; updater: **sudo journalctl -u vyos-manager-upgrade.service**
 - Data: **/var/lib/vyos-manager/nodes.db**
 - SNMP settings: **/etc/vyos-manager/snmp.env** (root-only)
 - SSH settings/key/known hosts: **/etc/vyos-manager/** (protect private keys)

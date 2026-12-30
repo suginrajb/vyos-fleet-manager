@@ -1,0 +1,31 @@
+name: Signed Fleet Manager release
+on:
+  push:
+    tags:
+      - 'v*'
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build installer and signed checksum manifest
+        env:
+          VFM_RELEASE_SIGNING_PRIVATE_KEY: ${{ secrets.VFM_RELEASE_SIGNING_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$VFM_RELEASE_SIGNING_PRIVATE_KEY" ]]; then
+            echo "Missing Actions secret VFM_RELEASE_SIGNING_PRIVATE_KEY" >&2
+            exit 1
+          fi
+          tar --sort=name --mtime='UTC 2020-01-01' --owner=0 --group=0 --numeric-owner -czf vyos-fleet-manager-ubuntu.tar.gz install.sh update.sh app.py ui.html login.html admin.html README.md
+          printf '%s\n' "$VFM_RELEASE_SIGNING_PRIVATE_KEY" > "$RUNNER_TEMP/release-signing.pem"
+          chmod 0600 "$RUNNER_TEMP/release-signing.pem"
+          sha256sum vyos-fleet-manager-ubuntu.tar.gz > SHA256SUMS
+          openssl dgst -sha256 -sign "$RUNNER_TEMP/release-signing.pem" -out SHA256SUMS.sig SHA256SUMS
+          rm -f "$RUNNER_TEMP/release-signing.pem"
+      - name: Publish release and signed assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" vyos-fleet-manager-ubuntu.tar.gz SHA256SUMS SHA256SUMS.sig --title "$GITHUB_REF_NAME" --generate-notes
