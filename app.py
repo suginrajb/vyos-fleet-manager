@@ -26,6 +26,7 @@ def dbconn():
     cols={r[1] for r in c.execute('PRAGMA table_info(nodes)')}
     if 'snmp_port' not in cols: c.execute('ALTER TABLE nodes ADD COLUMN snmp_port INTEGER NOT NULL DEFAULT 161')
     if 'community' not in cols: c.execute("ALTER TABLE nodes ADD COLUMN community TEXT NOT NULL DEFAULT ''")
+    if 'group_name' not in cols: c.execute("ALTER TABLE nodes ADD COLUMN group_name TEXT NOT NULL DEFAULT 'Ungrouped'")
     c.execute('CREATE TABLE IF NOT EXISTS samples(node_id INTEGER NOT NULL,ts_ms INTEGER NOT NULL,cpu_percent REAL,memory_percent REAL,rx_bps REAL,tx_bps REAL,interfaces_json TEXT NOT NULL,PRIMARY KEY(node_id,ts_ms))')
     c.execute("CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY,username TEXT NOT NULL UNIQUE,display_name TEXT NOT NULL,role TEXT NOT NULL CHECK(role IN ('admin','viewer')),salt BLOB NOT NULL,password_hash BLOB NOT NULL,created_at INTEGER NOT NULL)")
     c.execute('CREATE TABLE IF NOT EXISTS sessions(token_hash TEXT PRIMARY KEY,user_id INTEGER NOT NULL,expires_at INTEGER NOT NULL,created_at INTEGER NOT NULL,FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE)')
@@ -317,13 +318,13 @@ class Handler(BaseHTTPRequestHandler):
                 except Exception:self.send_json(503,{'error':'could not queue the updater request'});return
                 self.send_json(202,{'accepted':True,'message':'Update request queued. The root systemd job verifies the signed release before installation.'});return
             if path!='/api/nodes': self.send_json(404,{'error':'not found'}); return
-            name=str(d.get('name','')).strip(); address=str(d.get('address','')).strip(); port=int(d.get('snmp_port',161));community=d.get('community','')
+            name=str(d.get('name','')).strip(); address=str(d.get('address','')).strip(); port=int(d.get('snmp_port',161));community=d.get('community','');group_name=str(d.get('group_name','Ungrouped')).strip() or 'Ungrouped'
             if not isinstance(community,str):raise ValueError('SNMP community must be text.')
             community=community.strip()
             if len(community)>255 or any(ch in community for ch in ('\n','\r','"',chr(92))):raise ValueError('SNMP community contains unsupported characters or is too long.')
-            if not name or not address or len(name)>100 or len(address)>253 or not 1<=port<=65535: raise ValueError('provide a name, address, and valid SNMP port (1–65535)')
+            if not name or not address or len(name)>100 or len(address)>253 or len(group_name)>80 or not 1<=port<=65535: raise ValueError('provide valid router name, address, group (max 80 chars), and SNMP port (1–65535)')
             if not re.fullmatch(r'[A-Za-z0-9_.:-]+',address): raise ValueError('address must be an IP address or hostname')
-            with dbconn() as c: ident=c.execute('INSERT INTO nodes(name,address,snmp_port,created_at,community) VALUES(?,?,?,?,?)',(name,address,port,int(time.time()),community)).lastrowid
+            with dbconn() as c: ident=c.execute('INSERT INTO nodes(name,address,snmp_port,created_at,community,group_name) VALUES(?,?,?,?,?,?)',(name,address,port,int(time.time()),community,group_name)).lastrowid
             self.send_json(201,{'id':ident})
         except sqlite3.IntegrityError:self.send_json(409,{'error':'that username already exists'})
         except (ValueError,TypeError,json.JSONDecodeError) as e: self.send_json(400,{'error':str(e)})
